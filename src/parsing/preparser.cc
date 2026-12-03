@@ -148,6 +148,7 @@ PreParser::PreParseResult PreParser::PreParseFunction(
     CheckArityRestrictions(formals.arity, kind, formals.has_rest,
                            function_scope->start_position(),
                            formals_end_position);
+    if (kind == FunctionKind::kNormalFunction) ParseOptionalTypeAnnotation();
   }
 
   Expect(Token::kLeftBrace);
@@ -308,6 +309,7 @@ PreParser::Expression PreParser::ParseFunctionLiteral(
     CheckArityRestrictions(formals.arity, kind, formals.has_rest,
                            start_position, formals_end_position);
 
+    if (kind == FunctionKind::kNormalFunction) ParseOptionalTypeAnnotation();
     Expect(Token::kLeftBrace);
 
     // Parse function body.

@@ -22,6 +22,7 @@
 #include "src/codegen/bailout-reason.h"
 #include "src/common/globals.h"
 #include "src/common/message-template.h"
+#include "src/flags/flags.h"
 #include "src/logging/log.h"
 #include "src/logging/runtime-call-stats-scope.h"
 #include "src/objects/function-kind.h"
@@ -1422,6 +1423,7 @@ class ParserBase {
   ExpressionT ParseImportExpressions();
   ExpressionT ParseNewTargetExpression();
 
+  bool ParseOptionalTypeAnnotation();
   V8_INLINE void ParseFormalParameter(FormalParametersT* parameters);
   void ParseFormalParameterList(FormalParametersT* parameters);
   void CheckArityRestrictions(int param_count, FunctionKind function_type,
@@ -4420,6 +4422,19 @@ ParserBase<Impl>::DoParseMemberExpressionContinuation(ExpressionT expression) {
 }
 
 template <typename Impl>
+bool ParserBase<Impl>::ParseOptionalTypeAnnotation() {
+  if (!v8_flags.experimental_typescript || !Check(Token::kColon)) return true;
+
+  Token::Value type = Next();
+  if (Token::IsAnyIdentifier(type) || Token::IsLiteral(type) ||
+      type == Token::kVoid) {
+    return true;
+  }
+  ReportUnexpectedToken(type);
+  return false;
+}
+
+template <typename Impl>
 void ParserBase<Impl>::ParseFormalParameter(FormalParametersT* parameters) {
   // FormalParameter[Yield,GeneratorParameter] :
   //   BindingElement[?Yield, ?GeneratorParameter]
@@ -4429,6 +4444,10 @@ void ParserBase<Impl>::ParseFormalParameter(FormalParametersT* parameters) {
   ExpressionT pattern = ParseBindingPattern();
   if (impl()->IsIdentifier(pattern)) {
     ClassifyParameter(impl()->AsIdentifier(pattern), pos, end_position());
+    if (parameters->scope->function_kind() == FunctionKind::kNormalFunction &&
+        !ParseOptionalTypeAnnotation()) {
+      return;
+    }
   } else {
     parameters->is_simple = false;
   }
@@ -4588,6 +4607,7 @@ void ParserBase<Impl>::ParseVariableDeclarations(
 
     IdentifierT name;
     ExpressionT pattern;
+    Scanner::Location variable_loc;
     // Check for an identifier first, so that we can elide the pattern in cases
     // where there is no initializer (and so no proxy needs to be created).
     if (V8_LIKELY(Token::IsAnyIdentifier(peek()))) {
@@ -4596,6 +4616,12 @@ void ParserBase<Impl>::ParseVariableDeclarations(
                       impl()->IsEvalOrArguments(name))) {
         impl()->ReportMessageAt(scanner()->location(),
                                 MessageTemplate::kStrictEvalArguments);
+        return;
+      }
+      variable_loc = scanner()->location();
+      if (parsing_result->descriptor.mode != VariableMode::kUsing &&
+          parsing_result->descriptor.mode != VariableMode::kAwaitUsing &&
+          !ParseOptionalTypeAnnotation()) {
         return;
       }
       if (peek() == Token::kAssign ||
@@ -4614,6 +4640,7 @@ void ParserBase<Impl>::ParseVariableDeclarations(
       name = impl()->NullIdentifier();
       pattern = ParseBindingPattern();
       DCHECK(!impl()->IsIdentifier(pattern));
+      variable_loc = scanner()->location();
     } else {
       // `using` declarations should have an identifier.
       impl()->ReportMessageAt(scanner_->peek_location(),
@@ -4621,8 +4648,6 @@ void ParserBase<Impl>::ParseVariableDeclarations(
                               "using");
       return;
     }
-
-    Scanner::Location variable_loc = scanner()->location();
 
     ExpressionT value = impl()->NullExpression();
     int value_beg_pos = kNoSourcePosition;
@@ -4655,8 +4680,6 @@ void ParserBase<Impl>::ParseVariableDeclarations(
       if (!has_error()) {
         // We should never get identifier patterns for the non-initializer path,
         // as those expressions should be elided.
-        DCHECK_EQ(!impl()->IsNull(name),
-                  Token::IsAnyIdentifier(scanner()->current_token()));
         DCHECK_IMPLIES(impl()->IsNull(pattern), !impl()->IsNull(name));
         // The only times we have a non-null pattern are:
         //   1. This is a destructuring declaration (with no initializer, which

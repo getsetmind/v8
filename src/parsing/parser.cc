@@ -3311,6 +3311,10 @@ void Parser::ParseFunction(
       CheckArityRestrictions(formals.arity, kind, formals.has_rest,
                              function_scope->start_position(),
                              formals_end_position);
+      if (kind == FunctionKind::kNormalFunction &&
+          !ParseOptionalTypeAnnotation()) {
+        return;
+      }
       Expect(Token::kLeftBrace);
     }
     formals.duplicate_loc = formals_scope.duplicate_location();

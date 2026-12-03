@@ -321,6 +321,9 @@ DEFINE_BOOL(experimental, false,
   FLAG(BOOL, bool, nam, false, cmt " (experimental)") \
   DEFINE_IMPLICATION(nam, experimental)
 
+DEFINE_EXPERIMENTAL_FEATURE(experimental_typescript,
+                            "parse basic TypeScript type annotations")
+
 DEFINE_EXPERIMENTAL_FEATURE(array_destructure_bytecode,
                             "enable experimental ArrayDestructure bytecode")
 
