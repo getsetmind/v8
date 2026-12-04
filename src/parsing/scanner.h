@@ -362,6 +362,7 @@ class V8_EXPORT_PRIVATE Scanner {
 
   // Returns the next token and advances input.
   Token::Value Next();
+  bool ConsumeTypeArgumentClose();
 
   // With a comma in peek(), consume a run of immediate integer/null elements
   // and their commas within the current input buffer, leaving the last

@@ -1561,7 +1561,8 @@ const AstRawString* Parser::ParseExportSpecifierName() {
   return EmptyIdentifierString();
 }
 
-ZonePtrList<const Parser::NamedImport>* Parser::ParseNamedImports(int pos) {
+ZonePtrList<const Parser::NamedImport>* Parser::ParseNamedImports(
+    int pos, bool is_type_only) {
   // NamedImports :
   //   '{' '}'
   //   '{' ImportsList '}'
@@ -1578,7 +1579,9 @@ ZonePtrList<const Parser::NamedImport>* Parser::ParseNamedImports(int pos) {
 
   Expect(Token::kLeftBrace);
 
-  auto result = zone()->New<ZonePtrList<const NamedImport>>(1, zone());
+  auto* result = is_type_only
+                     ? nullptr
+                     : zone()->New<ZonePtrList<const NamedImport>>(1, zone());
   while (peek() != Token::kRightBrace) {
     const AstRawString* import_name = ParseExportSpecifierName();
     const AstRawString* local_name = import_name;
@@ -1594,17 +1597,19 @@ ZonePtrList<const Parser::NamedImport>* Parser::ParseNamedImports(int pos) {
                                   flags().is_module())) {
       ReportMessage(MessageTemplate::kUnexpectedReserved);
       return nullptr;
-    } else if (IsEvalOrArguments(local_name)) {
+    } else if (!is_type_only && IsEvalOrArguments(local_name)) {
       ReportMessage(MessageTemplate::kStrictEvalArguments);
       return nullptr;
     }
 
-    DeclareUnboundVariable(local_name, VariableMode::kConst,
-                           kNeedsInitialization, position());
+    if (!is_type_only) {
+      DeclareUnboundVariable(local_name, VariableMode::kConst,
+                             kNeedsInitialization, position());
 
-    NamedImport* import =
-        zone()->New<NamedImport>(import_name, local_name, location);
-    result->Add(import, zone());
+      NamedImport* import =
+          zone()->New<NamedImport>(import_name, local_name, location);
+      result->Add(import, zone());
+    }
 
     if (peek() == Token::kRightBrace) break;
     Expect(Token::kComma);
@@ -1705,6 +1710,30 @@ void Parser::ParseImportDeclaration() {
     return;
   }
 
+  if (v8_flags.experimental_typescript && tok == Token::kIdentifier &&
+      scanner()->NextSymbol(ast_value_factory())->IsOneByteEqualTo("type")) {
+    Token::Value after_type = PeekAhead();
+    // A single identifier after 'type' could be the 'from' of a value import.
+    if (after_type == Token::kMul || after_type == Token::kLeftBrace ||
+        (Token::IsAnyIdentifier(after_type) &&
+         PeekAheadAhead() == Token::kIdentifier)) {
+      Consume(Token::kIdentifier);
+      if (Check(Token::kMul)) {
+        ExpectContextualKeyword(ast_value_factory()->as_string());
+        ParseIdentifier();
+      } else if (after_type == Token::kLeftBrace) {
+        ParseNamedImports(pos, /*is_type_only=*/true);
+      } else {
+        ParseIdentifier();
+      }
+      ExpectContextualKeyword(ast_value_factory()->from_string());
+      ParseModuleSpecifier();
+      ParseImportWithOrAssertClause();
+      ExpectSemicolon();
+      return;
+    }
+  }
+
   // Parse ImportedDefaultBinding or 'source' ImportedBinding if present.
   const AstRawString* import_default_binding = nullptr;
   Scanner::Location import_default_binding_loc;
@@ -1755,7 +1784,7 @@ void Parser::ParseImportDeclaration() {
           ReportUnexpectedToken(scanner()->current_token());
           return;
         }
-        named_imports = ParseNamedImports(pos);
+        named_imports = ParseNamedImports(pos, /*is_type_only=*/false);
         break;
 
       default:

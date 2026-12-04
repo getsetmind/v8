@@ -321,7 +321,7 @@ class V8_EXPORT_PRIVATE Parser : public NON_EXPORTED_BASE(ParserBase<Parser>) {
           location(location) {}
   };
   const AstRawString* ParseExportSpecifierName();
-  ZonePtrList<const NamedImport>* ParseNamedImports(int pos);
+  ZonePtrList<const NamedImport>* ParseNamedImports(int pos, bool is_type_only);
 
   ImportAttributes* ParseImportWithOrAssertClause();
   Statement* BuildInitializationBlock(DeclarationParsingResult* parsing_result);

@@ -1008,13 +1008,24 @@ class ModuleEmbedderData {
 
   explicit ModuleEmbedderData(Isolate* isolate)
       : isolate_(isolate),
-        module_to_specifier_map(10, ModuleGlobalHash(isolate)) {}
+        module_info_map(10, ModuleGlobalHash(isolate)) {}
+
+  struct ModuleInfo {
+    explicit ModuleInfo(const std::string& specifier) : specifier(specifier) {}
+
+    std::string specifier;
+    std::map<std::string, std::string> typescript_fallbacks;
+  };
+
+  const ModuleInfo& GetModuleInfo(Local<Module> module) {
+    Global<Module> global_module(isolate_, module);
+    auto it = module_info_map.find(global_module);
+    CHECK(it != module_info_map.end());
+    return it->second;
+  }
 
   std::string GetModuleSpecifier(Local<Module> module) {
-    Global<Module> global_module(isolate_, module);
-    auto specifier_it = module_to_specifier_map.find(global_module);
-    CHECK(specifier_it != module_to_specifier_map.end());
-    return specifier_it->second;
+    return GetModuleInfo(module).specifier;
   }
 
   Local<Module> GetModule(
@@ -1075,9 +1086,8 @@ class ModuleEmbedderData {
   // Map from (normalized module specifier, module type) pair to ModuleSource.
   std::map<std::pair<std::string, ModuleType>, Global<Object>>
       module_source_map;
-  // Map from Module to its URL as defined in the ScriptOrigin
-  std::unordered_map<Global<Module>, std::string, ModuleGlobalHash>
-      module_to_specifier_map;
+  std::unordered_map<Global<Module>, ModuleInfo, ModuleGlobalHash>
+      module_info_map;
 
   // Origin location used for resolving modules when referrer is null.
   std::string origin;
@@ -1458,6 +1468,56 @@ std::string NormalizeModuleSpecifier(const std::string& specifier,
   return NormalizePath(specifier, dir_name);
 }
 
+std::optional<std::string> FindTypeScriptModuleFallback(
+    const ModuleEmbedderData& module_data, const std::string& specifier,
+    const std::string& absolute_path, ModuleType module_type) {
+  if (!i::v8_flags.experimental_typescript ||
+      module_type != ModuleType::kJavaScript || !specifier.ends_with(".js") ||
+      !(specifier.starts_with("./") || specifier.starts_with("../") ||
+        specifier.starts_with(".\\") || specifier.starts_with("..\\"))) {
+    return std::nullopt;
+  }
+  if (module_data.module_map.contains({absolute_path, module_type})) {
+    return std::nullopt;
+  }
+  if (Shell::options.bundle) {
+    i::ParkedMutexGuard lock_guard(
+        i::Isolate::Current()->main_thread_local_isolate(),
+        bundle_module_files_mutex.Pointer());
+    if (bundle_module_files.contains(absolute_path)) return std::nullopt;
+  }
+
+  std::string fallback = absolute_path;
+  fallback.replace(fallback.size() - 3, 3, ".ts");
+#if defined(V8_OS_WIN)
+  std::wstring original_path =
+      base::OS::ConvertUtf8StringToUtf16(absolute_path.c_str());
+  if (GetFileAttributesW(original_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return std::nullopt;
+  }
+  DWORD error = GetLastError();
+  if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+    return std::nullopt;
+  }
+  std::wstring fallback_path =
+      base::OS::ConvertUtf8StringToUtf16(fallback.c_str());
+  DWORD fallback_attributes = GetFileAttributesW(fallback_path.c_str());
+  if (fallback_attributes == INVALID_FILE_ATTRIBUTES ||
+      (fallback_attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    return std::nullopt;
+  }
+#else
+  struct stat info;
+  if (lstat(absolute_path.c_str(), &info) == 0 || errno != ENOENT) {
+    return std::nullopt;
+  }
+  if (stat(fallback.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+    return std::nullopt;
+  }
+#endif
+  return fallback;
+}
+
 #if V8_ENABLE_WEBASSEMBLY
 std::string RemoveExtension(const std::string& file_path) {
   size_t last_slash = file_path.find_last_of("/\\");
@@ -1479,14 +1539,20 @@ MaybeLocal<Module> ResolveModuleCallback(Local<Context> context,
   Isolate* isolate = Isolate::GetCurrent();
   i::CppGCManaged<ModuleEmbedderData>::Ptr module_data =
       GetModuleDataFromContext(context);
-  std::string referrer_specifier = module_data->GetModuleSpecifier(referrer);
+  const auto& referrer_info = module_data->GetModuleInfo(referrer);
 
   std::string stl_specifier = ToSTLString(isolate, specifier);
   std::string absolute_path =
-      NormalizeModuleSpecifier(stl_specifier, DirName(referrer_specifier));
+      NormalizeModuleSpecifier(stl_specifier, DirName(referrer_info.specifier));
   ModuleType module_type =
       ModuleEmbedderData::ModuleTypeFromImportSpecifierAndAttributes(
-          stl_specifier, import_attributes, true);
+          absolute_path, import_attributes, true);
+  if (module_type == ModuleType::kJavaScript) {
+    auto it = referrer_info.typescript_fallbacks.find(stl_specifier);
+    if (it != referrer_info.typescript_fallbacks.end()) {
+      return module_data->GetModule(std::make_pair(it->second, module_type));
+    }
+  }
   return module_data->GetModule(std::make_pair(absolute_path, module_type));
 }
 
@@ -1735,10 +1801,10 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
   CHECK(module_map_inserted.second);
   module_data->inserted_modules.push_back(module_map_inserted.first);
 
-  auto module_to_specifier_map_inserted =
-      module_data->module_to_specifier_map.insert(
-          std::make_pair(Global<Module>(isolate, module), module_specifier));
-  CHECK(module_to_specifier_map_inserted.second);
+  auto [module_info_it, info_inserted] = module_data->module_info_map.try_emplace(
+      Global<Module>(isolate, module), module_specifier);
+  CHECK(info_inserted);
+  auto& module_info = module_info_it->second;
 
   std::string dir_name = DirName(module_specifier);
 
@@ -1776,6 +1842,14 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
         break;
       }
     } else {
+      if (auto fallback = FindTypeScriptModuleFallback(
+              *module_data, specifier, normalized_specifier,
+              request_module_type)) {
+        // Rechecking the filesystem at instantiation could select a different
+        // module than the one fetched here.
+        module_info.typescript_fallbacks.emplace(specifier, *fallback);
+        normalized_specifier = std::move(*fallback);
+      }
       if (module_data->module_map.count(
               std::make_pair(normalized_specifier, request_module_type))) {
         continue;
@@ -1793,7 +1867,7 @@ MaybeLocal<Module> Shell::FetchModuleTree(Local<Module> referrer,
   if (referrer.IsEmpty()) {
     if (result.IsEmpty()) {
       for (auto it : module_data->inserted_modules) {
-        module_data->module_to_specifier_map.erase(it->second);
+        module_data->module_info_map.erase(it->second);
         module_data->module_map.erase(it);
       }
     }
@@ -2182,6 +2256,10 @@ void Shell::DoHostImportModuleDynamically(v8::Local<v8::Data> data) {
       }
       case v8::ModuleImportPhase::kDefer:
       case v8::ModuleImportPhase::kEvaluation: {
+        if (auto fallback = FindTypeScriptModuleFallback(
+                *module_data, specifier, absolute_path, module_type)) {
+          absolute_path = std::move(*fallback);
+        }
         Local<Module> root_module;
         auto module_it = module_data->module_map.find(
             std::make_pair(absolute_path, module_type));

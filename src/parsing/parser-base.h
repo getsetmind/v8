@@ -1386,6 +1386,7 @@ class ParserBase {
                                               int condition_pos);
   ExpressionT ParseLogicalExpression();
   ExpressionT ParseCoalesceExpression(ExpressionT expression);
+  int PeekBinaryPrecedence();
   ExpressionT ParseBinaryContinuation(ExpressionT x, int prec, int prec1);
   V8_INLINE ExpressionT ParseBinaryExpression(int prec);
   ExpressionT ParseUnaryOrPrefixExpression();
@@ -1424,6 +1425,8 @@ class ParserBase {
   ExpressionT ParseNewTargetExpression();
 
   bool ParseOptionalTypeAnnotation();
+  bool ParseTypeAnnotation();
+  bool ParsePostfixTypeAnnotation();
   V8_INLINE void ParseFormalParameter(FormalParametersT* parameters);
   void ParseFormalParameterList(FormalParametersT* parameters);
   void CheckArityRestrictions(int param_count, FunctionKind function_type,
@@ -3683,13 +3686,42 @@ ParserBase<Impl>::ParseConditionalChainExpression(ExpressionT condition,
   return expr;
 }
 
+template <typename Impl>
+int ParserBase<Impl>::PeekBinaryPrecedence() {
+  if (v8_flags.experimental_typescript &&
+      !scanner()->HasLineTerminatorBeforeNext() &&
+      PeekContextualKeyword(ast_value_factory()->as_string())) {
+    return Token::Precedence(Token::kLessThan, accept_IN_);
+  }
+  return Token::Precedence(peek(), accept_IN_);
+}
+
 // Precedence >= 4
 template <typename Impl>
 typename ParserBase<Impl>::ExpressionT
 ParserBase<Impl>::ParseBinaryContinuation(ExpressionT x, int prec, int prec1) {
   do {
     // prec1 >= 4
-    while (Token::Precedence(peek(), accept_IN_) == prec1) {
+    while (PeekBinaryPrecedence() == prec1) {
+      if (peek() == Token::kIdentifier) {
+        const int pos = peek_position();
+        Consume(Token::kIdentifier);
+        if (!Check(Token::kConst) && !ParseTypeAnnotation()) {
+          return impl()->FailureExpression();
+        }
+        const Scanner::Location loc(pos, end_position());
+        expression_scope()->RecordDeclarationError(
+            loc, MessageTemplate::kInvalidDestructuringTarget);
+        expression_scope()->RecordPatternError(
+            loc, MessageTemplate::kInvalidDestructuringTarget);
+        if (peek() == Token::kArrow) {
+          ReportUnexpectedToken(Next());
+          return impl()->FailureExpression();
+        }
+        prec1 = std::max(prec1, PeekBinaryPrecedence());
+        continue;
+      }
+
       SourceRange right_range;
       int pos = peek_position();
       ExpressionT y;
@@ -3757,7 +3789,7 @@ typename ParserBase<Impl>::ExpressionT ParserBase<Impl>::ParseBinaryExpression(
   }
 
   ExpressionT x = ParseUnaryExpression();
-  int prec1 = Token::Precedence(peek(), accept_IN_);
+  int prec1 = PeekBinaryPrecedence();
   if (prec1 >= prec) {
     return ParseBinaryContinuation(x, prec, prec1);
   }
@@ -4424,14 +4456,50 @@ ParserBase<Impl>::DoParseMemberExpressionContinuation(ExpressionT expression) {
 template <typename Impl>
 bool ParserBase<Impl>::ParseOptionalTypeAnnotation() {
   if (!v8_flags.experimental_typescript || !Check(Token::kColon)) return true;
+  return ParseTypeAnnotation();
+}
 
+template <typename Impl>
+bool ParserBase<Impl>::ParseTypeAnnotation() {
+  CheckStackOverflow();
+  if (has_error()) return false;
+
+  do {
+    if (!ParsePostfixTypeAnnotation()) return false;
+  } while (Check(Token::kBitOr));
+  return true;
+}
+
+template <typename Impl>
+bool ParserBase<Impl>::ParsePostfixTypeAnnotation() {
   Token::Value type = Next();
-  if (Token::IsAnyIdentifier(type) || Token::IsLiteral(type) ||
-      type == Token::kVoid) {
-    return true;
+  if (type == Token::kLeftParen) {
+    if (!ParseTypeAnnotation()) return false;
+    Expect(Token::kRightParen);
+    if (has_error()) return false;
+  } else if (Token::IsAnyIdentifier(type)) {
+    if (!scanner()->HasLineTerminatorBeforeNext() && Check(Token::kLessThan)) {
+      if (!ParseTypeAnnotation()) return false;
+      while (!scanner()->ConsumeTypeArgumentClose()) {
+        if (!Check(Token::kComma)) {
+          ReportUnexpectedToken(Next());
+          return false;
+        }
+        if (scanner()->ConsumeTypeArgumentClose()) break;
+        if (!ParseTypeAnnotation()) return false;
+      }
+    }
+  } else if (!Token::IsLiteral(type) && type != Token::kVoid) {
+    ReportUnexpectedToken(type);
+    return false;
   }
-  ReportUnexpectedToken(type);
-  return false;
+
+  while (!scanner()->HasLineTerminatorBeforeNext() &&
+         Check(Token::kLeftBracket)) {
+    Expect(Token::kRightBracket);
+    if (has_error()) return false;
+  }
+  return true;
 }
 
 template <typename Impl>

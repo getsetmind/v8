@@ -5,3 +5,4 @@
 assertThrows(() => eval("const value: number = 42;"), SyntaxError);
 assertThrows(() => eval("function f(value: number) {}"), SyntaxError);
 assertThrows(() => eval("function f(): number { return 42; }"), SyntaxError);
+assertThrows(() => eval("1 as number"), SyntaxError);

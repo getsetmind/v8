@@ -331,6 +331,43 @@ Token::Value Scanner::Next() {
   return current().token;
 }
 
+bool Scanner::ConsumeTypeArgumentClose() {
+  Token::Value remainder;
+  switch (peek()) {
+    case Token::kGreaterThan:
+      Next();
+      return true;
+    case Token::kGreaterThanEq:
+      remainder = Token::kAssign;
+      break;
+    case Token::kSar:
+      remainder = Token::kGreaterThan;
+      break;
+    case Token::kAssignSar:
+      remainder = Token::kGreaterThanEq;
+      break;
+    case Token::kShr:
+      remainder = Token::kSar;
+      break;
+    case Token::kAssignShr:
+      remainder = Token::kAssignSar;
+      break;
+    default:
+      return false;
+  }
+
+  // Don't rewind the source: later tokens may already be buffered.
+  int begin = next().location.beg_pos;
+  current_->token = Token::kGreaterThan;
+  current_->location = Location(begin, begin + 1);
+  current_->after_line_terminator = next().after_line_terminator;
+  current_->invalid_template_escape_message = MessageTemplate::kNone;
+  next_->token = remainder;
+  next_->location.beg_pos = begin + 1;
+  next_->after_line_terminator = false;
+  return true;
+}
+
 base::Vector<const Scanner::ArrayLiteralElement>
 Scanner::ScanArrayLiteralElementRun() {
   const int begin_pos = source_pos();
